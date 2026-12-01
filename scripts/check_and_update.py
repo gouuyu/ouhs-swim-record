@@ -867,7 +867,16 @@ def main():
         send_line_broadcast("\n".join(lines))
         log("エラーが発生したため、その旨をLINEに通知しました。")
     else:
-        log("新しい記録はありませんでした。通知は行いません。")
+        # 2026-12追加: このLINE通知は選手・保護者向けの一斉配信ではなく、
+        # 運用者（本人）だけが見ているとのことなので、「新しい記録もエラーも
+        # 無く、静かに正常終了した」場合も、安心材料として簡潔な完了報告を送る。
+        quiet_text = (
+            f"✅ OUHS SWIM TEAM ロスター自動チェック（{current_year}年度）\n"
+            f"{len(swimmer_names)}名を確認しましたが、新しい記録はありませんでした。"
+            "エラーもなく正常に完了しています。"
+        )
+        send_line_broadcast(quiet_text)
+        log("新しい記録はありませんでしたが、正常完了の旨をLINEに通知しました。")
 
     # commit・push は呼び出し経路（GitHub Actions／タスクスケジューラ／手動実行）に
     # よらず、必ずここで完結させる（詳細はgit_commit_and_pushのdocstring参照）。
