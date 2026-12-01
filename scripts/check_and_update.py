@@ -708,7 +708,16 @@ def main():
 
     results = []
     errors = []
-    with sync_playwright() as p:
+    # 2026-11、ある週の実行で「2人目の選手からPage.goto: Page crashed」が発生し、
+    # その後の46人全員が同じエラーで失敗し続けた事故があった（原因はおそらく
+    # パソコンがスリープから復帰した直後の不安定さ）。それまでは、一度ブラウザ
+    # (page)がクラッシュすると、以降ずっと同じ壊れたpageを使い回し続けてしまい、
+    # 残り全員が共倒れになる作りだった。再起動・再ログインして復旧できるように
+    # launch_browser_and_login() に切り出し、クラッシュを検知したらこれを
+    # 呼び直して続行する。
+    CRASH_KEYWORDS = ("crashed", "has been closed", "Target closed", "Target page")
+
+    def launch_browser_and_login(p):
         browser = p.chromium.launch()
         # Playwrightの既定のヘッドレスChromiumは、自分自身を"HeadlessChrome"という
         # 自動化ツールだと分かる名前でサイトに名乗ってしまう。多くのサイトのWAF
@@ -724,25 +733,64 @@ def main():
             viewport={"width": 412, "height": 915},
         )
         page = context.new_page()
+        do_login(page)
+        return browser, context, page
+
+    with sync_playwright() as p:
         try:
-            do_login(page)
+            browser, context, page = launch_browser_and_login(p)
         except Exception as e:
             log(f"ログイン処理でエラー: {e}")
-            browser.close()
             sys.exit(1)
 
-        for name in swimmer_names:
+        retried_indices = set()
+        i = 0
+        while i < len(swimmer_names):
+            name = swimmer_names[i]
             try:
                 result = process_swimmer(page, name, current_year, roster_by_name[name])
                 results.append(result)
                 if result["error"]:
                     errors.append((name, result["error"]))
+                i += 1
             except Exception as e:
+                err_text = str(e)
                 log(f"  選手処理中にエラー: {e}")
-                save_debug_screenshot(page, f"error_{norm_nospace(name)}")
-                errors.append((name, str(e)))
+                try:
+                    is_crash = page.is_closed() or any(kw in err_text for kw in CRASH_KEYWORDS)
+                except Exception:
+                    is_crash = True
+                try:
+                    save_debug_screenshot(page, f"error_{norm_nospace(name)}")
+                except Exception:
+                    pass
+                errors.append((name, err_text))
 
-        browser.close()
+                if is_crash and i not in retried_indices:
+                    # 同じ選手につき1回だけ、ブラウザを作り直して再ログインの上
+                    # リトライする（無限ループ防止のため2回目はもう再起動しない）。
+                    retried_indices.add(i)
+                    log("  ※ ブラウザがクラッシュしたとみられるため、"
+                        "ブラウザを再起動・再ログインして続行します。")
+                    try:
+                        browser.close()
+                    except Exception:
+                        pass
+                    try:
+                        browser, context, page = launch_browser_and_login(p)
+                        log("  再起動・再ログインに成功しました。この選手から再開します。")
+                        continue  # iを進めずに同じ選手をやり直す
+                    except Exception as relaunch_err:
+                        log(f"  ※ ブラウザの再起動に失敗しました: {relaunch_err}。"
+                            "残りの選手の処理を中断します。")
+                        break
+                else:
+                    i += 1  # クラッシュ以外、またはリトライ済みならこの選手は諦めて次へ
+
+        try:
+            browser.close()
+        except Exception:
+            pass
 
     # パラ水泳の記録チェック（日本パラ水泳連盟 選手・記録データベース、
     # paraswim3.jp）。通常の51名チェックとは完全に独立したステップとして実行
@@ -801,6 +849,23 @@ def main():
     if results_with_new or para_notify:
         notif_text = build_notification_text(results_with_new, para_notify)
         send_line_broadcast(notif_text)
+    elif errors:
+        # 2026-11追加: 以前は「新しい記録が無ければ通知しない」だけだったため、
+        # ある週の実行がほぼ全選手でエラーになっても（＝新しい記録を確認
+        # しようがなかっただけなのに）LINEには何も届かず、異常に気付けない
+        # 事故があった。新しい記録が無くても、エラーが発生していた場合は
+        # 別内容で通知する。
+        shown = errors[:10]
+        lines = [
+            "⚠️ OUHS SWIM TEAM ロスター自動チェック",
+            f"{len(errors)}名の処理でエラーが発生しました（新しい記録は見つかりませんでした）。",
+            "",
+        ]
+        lines.extend(f"・{name}: {err}" for name, err in shown)
+        if len(errors) > len(shown):
+            lines.append(f"…他{len(errors) - len(shown)}名")
+        send_line_broadcast("\n".join(lines))
+        log("エラーが発生したため、その旨をLINEに通知しました。")
     else:
         log("新しい記録はありませんでした。通知は行いません。")
 
