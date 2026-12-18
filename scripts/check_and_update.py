@@ -704,7 +704,13 @@ def main():
     log(f"監視対象: ロスター全{len(swimmer_names)}名")
 
     import datetime
-    current_year = datetime.date.today().year
+    # 2026-12修正: 以前は today().year（西暦の年）をそのまま使っていたため、
+    # 1〜3月の実行では年度が1つ先（例: 2027年1月→「2027」）になり、サイトの
+    # 年度選択（4月始まりの年度）と一致しなくなる問題があった。ロスター側の
+    # history['year'] と同じ academic_year() で4月始まりの年度に揃える。
+    _today = datetime.date.today()
+    current_year = academic_year(_today.year, _today.month)
+    log(f"対象年度: {current_year}年度")
 
     results = []
     errors = []
@@ -737,10 +743,35 @@ def main():
         return browser, context, page
 
     with sync_playwright() as p:
-        try:
-            browser, context, page = launch_browser_and_login(p)
-        except Exception as e:
-            log(f"ログイン処理でエラー: {e}")
+        browser = context = page = None
+        login_error = None
+        for attempt in range(2):  # サイト側の一時的な不調かもしれないので、1回だけ作り直してリトライする
+            try:
+                browser, context, page = launch_browser_and_login(p)
+                login_error = None
+                break
+            except Exception as e:
+                login_error = e
+                log(f"ログイン処理でエラー（{attempt + 1}回目）: {e}")
+                try:
+                    if browser is not None:
+                        browser.close()
+                except Exception:
+                    pass
+
+        if login_error is not None:
+            # 2026-12追加: 以前はここでsys.exit(1)して即終了していたため、選手ごとの
+            # エラー通知・正常終了通知のどちらのコードにも到達できず、LINEに一切
+            # 何も届かない事故があった（2026-12、サイトへのアクセスが
+            # タイムアウトし続けたケースで発覚。選手処理中のエラーしか
+            # 通知対象になっていなかった）。ログイン自体の失敗も必ず通知する。
+            send_line_broadcast(
+                "⚠️ OUHS SWIM TEAM ロスター自動チェック\n"
+                "サイトへのログインに失敗したため、今回のチェックは実行できませんでした"
+                "（リトライも失敗）。\n"
+                f"エラー内容: {login_error}\n"
+                "サイト側の一時的な不調か、ネットワークの問題である可能性があります。"
+            )
             sys.exit(1)
 
         retried_indices = set()
