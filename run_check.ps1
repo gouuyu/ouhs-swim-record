@@ -39,26 +39,44 @@ python scripts\check_and_update.py 2>&1 | Out-File -FilePath $logFile -Append -E
 
 "" | Out-File -FilePath $logFile -Append -Encoding utf8
 
-# index.html に実際に変更があった場合だけ commit & push する。
-# （git status --porcelain だけで判定すると、last_run.log やキャッシュフォルダ
-# など他の無関係なファイルの存在にも反応して「変更あり」と誤判定してしまうため、
-# 必ず index.html だけを対象に diff で判定する）
+# 通常の commit & push は check_and_update.py 自身が最後に行う（結果は上の
+# Python側のログに出る）。ここでは「念のための後始末」だけを行う:
+#   (1) Pythonが途中で異常終了し、コミットされていない index.html の変更が
+#       残っていたら commit する
+#   (2) pushされていないコミットが残っていたら（Python側のpush失敗など）
+#       push し直す
+# 2026-12修正: 以前はここで改めて「index.htmlに変更があるか」を判定していたため、
+# Python側が既にcommit & push済みの回でも毎回「変更はありませんでした」と
+# ログに出て紛らわしかった。また、Python側のpushが失敗した場合も、変更は
+# 既にコミット済みなのでここでは検知できず、安全網として働いていなかった。
+# （判定対象は index.html だけ。git status --porcelain だと last_run.log など
+# 無関係なファイルにも反応してしまうため）
+$cleanupDone = $false
+
 git add index.html 2>&1 | Out-Null
 git diff --cached --quiet -- index.html
-
 if ($LASTEXITCODE -ne 0) {
-    "index.htmlに変更を検出しました。commit & push します。" | Out-File -FilePath $logFile -Append -Encoding utf8
+    $cleanupDone = $true
+    "（後始末）コミットされていない index.html の変更が残っていたため commit します（Python側が途中で終了した可能性があります）。" | Out-File -FilePath $logFile -Append -Encoding utf8
     $commitMsg = "スイムレコード自動チェック: 記録を更新 ($(Get-Date -Format 'yyyy-MM-dd'))"
-    git commit -m $commitMsg 2>&1 | Out-File -FilePath $logFile -Append -Encoding utf8
+    git commit -m $commitMsg 2>&1 | ForEach-Object { "$_" } | Out-File -FilePath $logFile -Append -Encoding utf8
+}
 
-    git push 2>&1 | Out-Null
+$ahead = git rev-list --count '@{u}..HEAD' 2>$null
+if ($LASTEXITCODE -eq 0 -and [int]$ahead -gt 0) {
+    $cleanupDone = $true
+    "（後始末）pushされていないコミットが${ahead}件あるため push します。" | Out-File -FilePath $logFile -Append -Encoding utf8
+    $pushOut = git push 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -eq 0) {
         "pushしました。" | Out-File -FilePath $logFile -Append -Encoding utf8
     } else {
         "push に失敗しました（終了コード: $LASTEXITCODE）。GitHub Desktopで手動でPushしてみてください。" | Out-File -FilePath $logFile -Append -Encoding utf8
+        $pushOut | Out-File -FilePath $logFile -Append -Encoding utf8
     }
-} else {
-    "index.htmlに変更はありませんでした。commit & push は行いません。" | Out-File -FilePath $logFile -Append -Encoding utf8
+}
+
+if (-not $cleanupDone) {
+    "（後始末の確認）未コミットの変更・未pushのコミットは残っていません。" | Out-File -FilePath $logFile -Append -Encoding utf8
 }
 
 "=== 実行終了: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" | Out-File -FilePath $logFile -Append -Encoding utf8
